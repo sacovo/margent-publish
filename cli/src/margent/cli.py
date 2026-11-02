@@ -1,13 +1,16 @@
 """margent push [DIR] [--server URL] [--branch B] [--dry-run] [--oidc]
 margent check [DIR] [--server URL]
+margent login [--server URL] [--agent [NAME]] [--no-browser]
+margent logout [--server URL]
 
-Token: MARGENT_TOKEN (a personal API token with the builds:push scope),
-or --oidc inside GitHub Actions (needs `permissions: id-token: write`).
+Token: MARGENT_TOKEN (a personal API token with the builds:push scope), else the one
+`margent login` saved for the server, or --oidc inside GitHub Actions (needs
+`permissions: id-token: write`).
 
-Server: --server or MARGENT_SERVER. A token push never takes the server from
-the repo's .margent.yml alone (a cloned repo must not decide where your token
-goes), and refuses if the yml names a different one. OIDC pushes may use it: the
-token's audience is bound to that server.
+Server: --server or MARGENT_SERVER, else the one server `margent login` saved a token
+for. A token push never takes the server from the repo's .margent.yml alone (a cloned
+repo must not decide where your token goes), and refuses if the yml names a different
+one. OIDC pushes may use it: the token's audience is bound to that server.
 
 The server scans and publishes in the background; push polls GET /api/builds/<id>
 (same credentials; a fresh OIDC token per poll) and prints the outcome, unless --no-wait.
@@ -31,7 +34,7 @@ from pathlib import Path
 import yaml
 
 from . import check as checker
-from . import gitinfo, limits
+from . import gitinfo, limits, login, net
 from .archive import ArchiveError, build_archive, collect, ignored_html
 
 CONFIG_NAME = ".margent.yml"
@@ -70,9 +73,10 @@ def resolve_server(args, config: dict, env=os.environ) -> str:
         if not url:
             raise CLIError(f"No server: pass --server, set MARGENT_SERVER or `server:` in {CONFIG_NAME}.")
         return check_server(url)
+    configured = configured or login.only_server(env)
     if not configured:
         raise CLIError(
-            "No server: pass --server or set MARGENT_SERVER. For token pushes the server is not"
+            "No server: pass --server, set MARGENT_SERVER or run margent login. For token pushes the server is not"
             f" taken from {CONFIG_NAME} (the repo must not choose where your token is sent)."
         )
     server = check_server(configured)
@@ -98,16 +102,6 @@ def oidc_token(server: str, env=os.environ) -> str:
         return json.load(resp)["value"]
 
 
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    """urllib copies Authorization onto any redirect target; a redirect is an error here."""
-
-    def redirect_request(self, *args, **kwargs):
-        return None
-
-
-_opener = urllib.request.build_opener(_NoRedirect)
-
-
 def _call(url: str, token: str, body: bytes | None = None, headers: dict | None = None) -> tuple[int, dict]:
     req = urllib.request.Request(  # noqa: S310 -- scheme checked by check_server
         url, data=body, method="POST" if body is not None else "GET", headers={"Authorization": f"Bearer {token}"}
@@ -115,7 +109,7 @@ def _call(url: str, token: str, body: bytes | None = None, headers: dict | None 
     for k, v in (headers or {}).items():
         req.add_header(k, v)
     try:
-        with _opener.open(req, timeout=TIMEOUT) as resp:  # scheme checked by check_server
+        with net.opener.open(req, timeout=TIMEOUT) as resp:  # scheme checked by check_server
             return resp.status, json.load(resp)
     except urllib.error.HTTPError as exc:
         try:
@@ -213,9 +207,9 @@ def push(args) -> int:
     if args.oidc:
         token = oidc_token(server)
     else:
-        token = os.environ.get("MARGENT_TOKEN", "")
+        token = os.environ.get("MARGENT_TOKEN", "") or login.stored_token(server)
         if not token:
-            raise CLIError("Set MARGENT_TOKEN to an API token with the builds:push scope.")
+            raise CLIError(f"Run margent login --server {server}, or set MARGENT_TOKEN to a token with builds:push.")
         if not branch:
             raise CLIError("Could not detect the branch; pass --branch.")
     status, data = upload(server, token, body, headers)
@@ -244,6 +238,41 @@ def check(args) -> int:
     return checker.report(checker.check(build_dir, paths, limit_set), source, sys.stdout)
 
 
+def login_server(args, env=os.environ) -> str:
+    """Where a token is requested or revoked: never from the repo's yml."""
+    url = args.server or env.get("MARGENT_SERVER") or login.only_server(env)
+    if not url:
+        raise CLIError("No server: pass --server or set MARGENT_SERVER.")
+    return check_server(url)
+
+
+def do_login(args) -> int:
+    server = login_server(args)
+    kind = login.AGENT if args.agent is not None else login.PUSH
+    data = login.get_code(server, kind=kind, label=args.agent or "", paste=login.wants_paste(args.no_browser))
+    if not isinstance(data.get("token"), str):
+        raise CLIError("The server's answer has no token.")
+    if data.get("kind") == login.AGENT:
+        login.finish_agent(data)
+    else:
+        login.finish_push(server, data)
+    return 0
+
+
+def do_logout(args) -> int:
+    server = login_server(args)
+    token = login.stored_token(server)
+    if not token:
+        print(f"No saved token for {server}.")
+        return 0
+    revoked = login.revoke(server, token)
+    login.forget(server)
+    print(f"{'Revoked' if revoked else 'Removed (it was already revoked or expired)'} the saved token for {server}.")
+    if os.environ.get("MARGENT_TOKEN"):
+        print("MARGENT_TOKEN is still set in this shell; logout doesn't touch it.")
+    return 0
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(prog="margent")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -257,12 +286,27 @@ def main(argv=None) -> int:
     c = sub.add_parser("check", help="Check which files will be tables, and that the upload fits the limits.")
     c.add_argument("dir", nargs="?", default="dist", help="Folder to check (default: dist).")
     c.add_argument("--server", help="Server whose limits to use (default: MARGENT_SERVER, then the yml's).")
+    li = sub.add_parser("login", help="Get a token through the browser.")
+    li.add_argument("--server", help="Server URL (default: MARGENT_SERVER).")
+    li.add_argument(
+        "--agent",
+        nargs="?",
+        const="Claude Code",
+        metavar="NAME",
+        help="A token for an MCP agent, shown as “via NAME” (default: Claude Code), instead of a push token.",
+    )
+    li.add_argument("--no-browser", action="store_true", help="Don't open a browser; paste the code it shows.")
+    lo = sub.add_parser("logout", help="Revoke and forget the saved push token.")
+    lo.add_argument("--server", help="Server URL (default: MARGENT_SERVER, or the only saved one).")
     args = parser.parse_args(argv)
+    commands = {"check": check, "push": push, "login": do_login, "logout": do_logout}
     try:
-        return check(args) if args.command == "check" else push(args)
-    except (CLIError, ArchiveError) as exc:
+        return commands[args.command](args)
+    except (CLIError, ArchiveError, login.LoginError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
+    except KeyboardInterrupt:
+        return 130
     except Exception as exc:  # git/network failures: short message, no traceback
         print(f"error: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 2

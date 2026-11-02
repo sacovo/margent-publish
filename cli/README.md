@@ -22,14 +22,15 @@ What it needs:
 - An `origin` remote on GitHub (`git@github.com:owner/repo.git` or
   `https://github.com/owner/repo`): it is sent as the repo, and each project only
   accepts pushes from its linked repo.
-- `MARGENT_TOKEN`: a personal API token with the `builds:push` scope (app:
-  **API tokens**), allowed for the projects. The project must have *direct push* on, and
-  you must be its owner or editor.
+- A push token: run `margent login` once (below), or set `MARGENT_TOKEN` to a personal
+  API token with the `builds:push` scope (app: **Connect your agent** → **Push token for
+  the CLI**), which wins over a saved one. The project must have *direct push* on, and you
+  must be its owner or editor.
 - `MARGENT_SERVER` (or `--server`): the app URL, e.g. `https://app.example.com`
-  or `http://127.0.0.1:8000` in dev. https is required except for 127.0.0.1, localhost
-  and ::1. For token pushes the server is never taken from `.margent.yml` alone (a
-  cloned repo must not decide where your token goes); if the yml names a different
-  server, the push is refused.
+  or `http://127.0.0.1:8000` in dev; without either, the one server `margent login` saved
+  a token for. https is required except for 127.0.0.1, localhost and ::1. For token pushes
+  the server is never taken from `.margent.yml` alone (a cloned repo must not decide where
+  your token goes); if the yml names a different server, the push is refused.
 
 The branch is the checked-out one (`--branch` overrides). In a clean checkout the commit
 SHA is recorded; with uncommitted changes the build is marked "dirty".
@@ -44,6 +45,25 @@ processing, `2` usage, git or network errors.
 Other options: `--dry-run` lists the files without uploading. `--oidc` authenticates with
 the GitHub Actions OIDC token instead of `MARGENT_TOKEN` (used by `../action`; the
 server may then come from the yml, since the token's audience binds it).
+
+## margent login, margent logout
+
+`margent login --server URL` gets a push token through the browser. It opens the
+consent page (and prints its link), where you choose the projects and the expiry, and
+waits for the page to hand the result back to a listener on `127.0.0.1`. The token is
+saved in `~/.config/margent/credentials.json` (`$XDG_CONFIG_HOME`, mode 0600), one per
+server, and `margent push` uses it when `MARGENT_TOKEN` is unset.
+
+Over SSH, or with `--no-browser`, nothing listens: open the link anywhere you are signed
+in, and paste the code the page shows into the terminal. Either way it is
+an authorization code with PKCE: the code is worthless without the secret only this CLI
+process holds, so a login link someone else sends you gives them nothing.
+
+`margent login --agent [NAME]` gets a token for an MCP agent instead (shown as
+"via NAME", default Claude Code). It isn't saved: with `claude` on PATH the CLI asks
+before running `claude mcp add`, otherwise it prints the setup for each client.
+
+`margent logout` revokes the saved token on the server and removes it from the file.
 
 ## margent check
 
