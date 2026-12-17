@@ -4,6 +4,10 @@ inputs:
   dir:
     description: Build output directory to publish.
     required: true
+  project:
+    description: Publish only to these of the projects .margent.yml lists (space-separated IDs). Defaults to all listed.
+    required: false
+    default: ""
   server:
     description: Server URL. Defaults to `server:` in .margent.yml.
     required: false
@@ -36,10 +40,13 @@ runs:
       env:
         INPUT_DIR: ${{ inputs.dir }}
         INPUT_SERVER: ${{ inputs.server }}
+        INPUT_PROJECT: ${{ inputs.project }}
       run: |
         set -euo pipefail
         args=(push "$INPUT_DIR" --oidc)
         if [ -n "$INPUT_SERVER" ]; then args+=(--server "$INPUT_SERVER"); fi
+        read -ra projects <<< "$INPUT_PROJECT"
+        for p in "${projects[@]}"; do args+=(--project "$p"); done
         # Only hash-pinned wheels from PyPI in a job that holds id-token: write; the CLI runs from source.
         venv="$RUNNER_TEMP/margent-venv"
         python3 -m venv "$venv"

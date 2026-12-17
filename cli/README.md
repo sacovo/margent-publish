@@ -39,8 +39,19 @@ After uploading, the CLI waits (up to 5 minutes) for the server's secret scan an
 processing, then prints the projects that accepted the build, or the findings
 (`file:line:rule (fingerprint)`; add the path glob or fingerprint to `secrets_allowlist`
 for false positives). `--no-wait` returns right after the upload. Exit codes: `0`
-accepted (possibly by no project; it says why to check), `1` rejected or still
-processing, `2` usage, git or network errors.
+accepted (possibly by no project; it says why to check), `1` rejected, still
+processing, or not accepted by every project named with `--project`, `2` usage, git or
+network errors.
+
+Several projects in one repo (one per report, say): `--project prj_…` (repeatable) sends
+only those projects in the uploaded yml, so the build goes to them alone. It only narrows:
+a project the yml doesn't list is refused before anything is uploaded.
+
+`--json` prints one JSON object on stdout when the server has answered: its answer
+(`build`, `status`, `accepted`, and for token pushes `projects`), `http_status`, the
+`exit` code, and `repo`, `branch`, `sha` (null when dirty) and `dirty`. Every other line
+goes to stderr. With `--dry-run` it lists `files` instead. Usage, git and network errors
+(exit code `2`) print no JSON.
 
 Other options: `--dry-run` lists the files without uploading. `--oidc` authenticates with
 the GitHub Actions OIDC token instead of `MARGENT_TOKEN` (used by `../action`; the

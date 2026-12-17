@@ -7,6 +7,7 @@ import tarfile
 from pathlib import Path
 
 import pytest
+import yaml
 
 from margent import cli, gitinfo
 from margent.archive import ArchiveError, build_archive, collect
@@ -127,6 +128,75 @@ def test_push(repo, uploads, monkeypatch, capsys):
     assert len(headers["X-Margent-Sha"]) == 40 and "X-Margent-Dirty" not in headers
     assert b"prj_abcdefgh" in members(call["body"])[".margent/config.yml"]
     assert "accepted by 1 project(s)" in capsys.readouterr().out
+
+
+def test_project_narrows_the_uploaded_yml(repo, uploads, monkeypatch):
+    monkeypatch.chdir(repo)
+    monkeypatch.setenv("MARGENT_TOKEN", "acp_test")
+    yml = "projects:\n  - prj_abcdefgh\n  - prj_ijklmnop\n  - prj_qrstuvwx\nsecrets_allowlist:\n  - data/keys.csv\n"
+    (repo / ".margent.yml").write_text(yml)
+    args = ["push", "dist", "--server", "https://app.test", "--project", "prj_qrstuvwx", "--project", "prj_ijklmnop"]
+    assert cli.main(args) == 1  # the fake server answers that only prj_abcdefgh took it
+    sent = yaml.safe_load(members(uploads[0]["body"])[".margent/config.yml"])
+    assert sent == {"projects": ["prj_qrstuvwx", "prj_ijklmnop"], "secrets_allowlist": ["data/keys.csv"]}
+
+
+def test_without_project_the_yml_is_sent_as_written(repo, uploads, monkeypatch):
+    monkeypatch.chdir(repo)
+    monkeypatch.setenv("MARGENT_TOKEN", "acp_test")
+    yml = "# comment\nprojects:\n  - prj_abcdefgh\n  - prj_ijklmnop\n"
+    (repo / ".margent.yml").write_text(yml)
+    assert cli.main(["push", "dist", "--server", "https://app.test"]) == 0
+    assert members(uploads[0]["body"])[".margent/config.yml"] == yml.encode()
+
+
+def test_project_cannot_add_an_unlisted_project(repo, uploads, monkeypatch, capsys):
+    monkeypatch.chdir(repo)
+    monkeypatch.setenv("MARGENT_TOKEN", "acp_test")
+    args = ["push", "dist", "--server", "https://app.test", "--project", "prj_zzzzzzzz"]
+    assert cli.main(args) == 2
+    assert not uploads and "prj_zzzzzzzz not listed in .margent.yml" in capsys.readouterr().err
+
+
+def test_named_projects_must_all_accept(capsys):
+    took_one = {"build": "bld_x", "status": "published", "accepted": 1, "projects": ["prj_abcdefgh"]}
+    assert cli.report(200, took_one, wanted=["prj_abcdefgh"]) == 0
+    assert cli.report(200, took_one, wanted=["prj_abcdefgh", "prj_ijklmnop"]) == 1
+    assert "prj_ijklmnop" in capsys.readouterr().out
+    assert cli.report(200, took_one) == 0  # without --project, any outcome that isn't a rejection is fine
+    # OIDC answers name no projects: the count decides.
+    assert cli.report(200, {"build": "bld_x", "accepted": 1}, wanted=["prj_abcdefgh", "prj_ijklmnop"]) == 1
+    assert cli.report(200, {"build": "bld_x", "accepted": 2}, wanted=["prj_abcdefgh", "prj_ijklmnop"]) == 0
+
+
+def test_json_puts_one_object_on_stdout(repo, uploads, monkeypatch, capsys):
+    monkeypatch.chdir(repo)
+    monkeypatch.setenv("MARGENT_TOKEN", "acp_test")
+    assert cli.main(["push", "dist", "--server", "https://app.test", "--json"]) == 0
+    captured = capsys.readouterr()
+    result = json.loads(captured.out)  # stdout is the JSON alone
+    assert result["build"] == "bld_x" and result["projects"] == ["prj_abcdefgh"] and result["exit"] == 0
+    assert result["repo"] == "acme/site" and result["branch"] == "main" and len(result["sha"]) == 40
+    assert result["dirty"] is False and result["http_status"] == 202
+    assert "accepted by 1 project(s)" in captured.err
+
+
+def test_json_reports_a_failed_promise(repo, uploads, monkeypatch, capsys):
+    monkeypatch.chdir(repo)
+    monkeypatch.setenv("MARGENT_TOKEN", "acp_test")
+    (repo / ".margent.yml").write_text("projects:\n  - prj_abcdefgh\n  - prj_ijklmnop\n")
+    (repo / "README").write_text("uncommitted")
+    args = ["push", "dist", "--server", "https://app.test", "--project", "prj_ijklmnop", "--json"]
+    assert cli.main(args) == 1
+    result = json.loads(capsys.readouterr().out)
+    assert result["exit"] == 1 and result["dirty"] is True and result["sha"] is None
+
+
+def test_json_dry_run(repo, uploads, monkeypatch, capsys):
+    monkeypatch.chdir(repo)
+    assert cli.main(["push", "dist", "--dry-run", "--json", "--server", "https://app.test"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["dry_run"] is True and "index.html" in result["files"] and not uploads
 
 
 def test_push_dirty_and_branch_override(repo, uploads, monkeypatch):

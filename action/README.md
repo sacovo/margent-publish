@@ -12,6 +12,7 @@ configured.
 | Input | Required | Default | |
 |---|---|---|---|
 | `dir` | yes | | Folder to publish: `.` for Markdown/CSV sources, or your build's output directory. |
+| `project` | no | all listed | Space-separated project IDs: publish only to these of the projects `.margent.yml` lists. |
 | `server` | no | `server:` in `.margent.yml` | Server URL. |
 | `gitleaks` | no | `true` | Run gitleaks (pinned version, checksum-verified) on `dir` before uploading. The server scans again regardless. |
 

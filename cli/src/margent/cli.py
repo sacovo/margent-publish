@@ -1,4 +1,4 @@
-"""margent push [DIR] [--server URL] [--branch B] [--dry-run] [--oidc]
+"""margent push [DIR] [--project PRJ]... [--server URL] [--branch B] [--dry-run] [--oidc] [--json]
 margent check [DIR] [--server URL]
 margent login [--server URL] [--agent [NAME]] [--no-browser]
 margent logout [--server URL]
@@ -11,6 +11,14 @@ Server: --server or MARGENT_SERVER, else the one server `margent login` saved a 
 for. A token push never takes the server from the repo's .margent.yml alone (a cloned
 repo must not decide where your token goes), and refuses if the yml names a different
 one. OIDC pushes may use it: the token's audience is bound to that server.
+
+--project narrows the upload to some of the projects .margent.yml lists: the yml sent with
+the build lists only those, so a repo with several projects (one per report, say) can
+publish each folder to its own. It can only narrow: a project the yml doesn't list is
+refused here, and the server still checks the link, branch and rights of each.
+
+--json prints one JSON object on stdout for scripts (the server's answer, the exit code,
+the branch and commit) and moves every other line to stderr.
 
 The server scans and publishes in the background; push polls GET /api/builds/<id>
 (same credentials; a fresh OIDC token per poll) and prints the outcome, unless --no-wait.
@@ -132,7 +140,7 @@ def wait(server: str, get_token, build: str, timeout: float = TIMEOUT, interval:
         time.sleep(interval)
 
 
-def report(status: int, data: dict, out=None) -> int:
+def report(status: int, data: dict, out=None, wanted: list[str] | None = None) -> int:
     out = out or sys.stdout
     if data.get("status") == "processing":
         print(
@@ -159,10 +167,31 @@ def report(status: int, data: dict, out=None) -> int:
             " (and for direct pushes: allow_direct_push, owner/editor role, token project allowlist).",
             file=out,
         )
+    if wanted:
+        # Named projects are a promise: a scheduled build must fail when one of them didn't take it.
+        # OIDC answers carry no project names (public Actions logs), only the count.
+        took = data.get("projects")
+        missing = [p for p in wanted if p not in took] if took is not None else []
+        if missing or (took is None and accepted < len(set(wanted))):
+            which = ", ".join(missing) or f"{accepted} of {len(set(wanted))} took it"
+            print(f"Not accepted by every project named with --project: {which}.", file=out)
+            return 1
     return 0
 
 
+def narrow_projects(config: dict, wanted: list[str]) -> str:
+    """The yml to upload when --project names some of the listed projects."""
+    listed = config.get("projects") or []
+    if not isinstance(listed, list):
+        raise CLIError(f"`projects` in {CONFIG_NAME} must be a list.")
+    unlisted = [p for p in wanted if p not in listed]
+    if unlisted:
+        raise CLIError(f"{', '.join(unlisted)} not listed in {CONFIG_NAME}; --project only narrows that list.")
+    return yaml.safe_dump({**config, "projects": list(dict.fromkeys(wanted))}, sort_keys=False)
+
+
 def push(args) -> int:
+    out = sys.stderr if args.json else sys.stdout  # with --json, stdout carries the JSON alone
     info = gitinfo.detect(Path.cwd())
     config_path = info.root / CONFIG_NAME
     if not config_path.is_file():
@@ -171,6 +200,8 @@ def push(args) -> int:
     config = yaml.safe_load(config_text) or {}
     if not isinstance(config, dict):
         raise CLIError(f"{CONFIG_NAME} must be a mapping (key: value).")
+    if args.project:
+        config_text = narrow_projects(config, args.project)
     server = resolve_server(args, config)
     build_dir = Path(args.dir)
     if not build_dir.is_dir():
@@ -196,13 +227,17 @@ def push(args) -> int:
     else:
         headers["X-Margent-Dirty"] = "1"
     state = "dirty" if info.dirty else info.sha[:12]
-    print(f"{len(paths)} files, {len(body)} bytes; {info.repo or '?'} {branch or '?'} ({state}) -> {server}")
+    print(f"{len(paths)} files, {len(body)} bytes; {info.repo or '?'} {branch or '?'} ({state}) -> {server}", file=out)
     limit_set, source = limits.fetch(server)
     for r in checker.problems(checker.check(build_dir, paths, limit_set)):
         print(f"Warning: {r.path}: {r.message} (margent check {args.dir} for details).", file=sys.stderr)
+    local = {"repo": info.repo, "branch": branch, "sha": info.sha if not info.dirty else None, "dirty": info.dirty}
     if args.dry_run:
-        for p in paths:
-            print(f"  {p}")
+        if args.json:
+            print(json.dumps({"dry_run": True, "files": paths, **local}))
+        else:
+            for p in paths:
+                print(f"  {p}")
         return 0
     if args.oidc:
         token = oidc_token(server)
@@ -214,9 +249,12 @@ def push(args) -> int:
             raise CLIError("Could not detect the branch; pass --branch.")
     status, data = upload(server, token, body, headers)
     if status == 202 and data.get("status") == "processing" and not args.no_wait:
-        print(f"Uploaded build {data.get('build')}; waiting for the server's secret scan...")
+        print(f"Uploaded build {data.get('build')}; waiting for the server's secret scan...", file=out)
         status, data = wait(server, (lambda: oidc_token(server)) if args.oidc else (lambda: token), data["build"])
-    return report(status, data)
+    code = report(status, data, out=out, wanted=args.project)
+    if args.json:
+        print(json.dumps({**data, "http_status": status, "exit": code, **local}))
+    return code
 
 
 def check(args) -> int:
@@ -278,6 +316,15 @@ def main(argv=None) -> int:
     sub = parser.add_subparsers(dest="command", required=True)
     p = sub.add_parser("push", help="Upload a built directory.")
     p.add_argument("dir", nargs="?", default="dist", help="Build output directory (default: dist).")
+    p.add_argument(
+        "--project",
+        action="append",
+        metavar="PRJ",
+        help="Publish only to this project of the yml's list (repeatable; default: all listed).",
+    )
+    p.add_argument(
+        "--json", action="store_true", help="Print the outcome as one JSON object on stdout; the rest on stderr."
+    )
     p.add_argument("--server", help="Server URL (default: MARGENT_SERVER; with --oidc also `server:` in the yml).")
     p.add_argument("--branch", help="Branch to publish as (default: current branch; ignored with --oidc).")
     p.add_argument("--dry-run", action="store_true", help="Build the archive and list files; don't upload.")
