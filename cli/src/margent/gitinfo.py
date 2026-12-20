@@ -28,7 +28,10 @@ def parse_remote(url: str) -> str:
 
 
 def detect(cwd: Path) -> GitInfo:
-    root = Path(_git(cwd, "rev-parse", "--show-toplevel"))
+    try:
+        root = Path(_git(cwd, "rev-parse", "--show-toplevel"))
+    except (subprocess.CalledProcessError, FileNotFoundError):
+        return GitInfo(root=cwd.resolve(), repo="", branch="main", sha="", dirty=True)
     try:
         remote = _git(root, "remote", "get-url", "origin")
     except subprocess.CalledProcessError:

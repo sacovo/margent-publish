@@ -72,7 +72,26 @@ def ignored_html(build_dir: Path, ignored: set[str]) -> list[str]:
 
 
 def build_archive(build_dir: Path, config_text: str, ignored: set[str] = frozenset()) -> tuple[bytes, list[str]]:
-    """Return (tar.gz bytes, file list). Uses build_dir/manifest.json if present."""
+    """Return (tar.gz bytes, file list). Accepts a directory or a single regular file."""
+    if build_dir.is_symlink():
+        raise ArchiveError(f"Symlinks are not supported: {build_dir.name}")
+    if build_dir.is_file():
+        name = build_dir.name
+        if name.casefold() in RESERVED or name in SKIP_NAMES:
+            raise ArchiveError(f"Reserved or skipped file name: {name}")
+        paths = [name]
+        manifest = json.dumps(default_manifest(paths), indent=1).encode()
+        buf = io.BytesIO()
+        with gzip.GzipFile(fileobj=buf, mode="wb", mtime=0) as gz, tarfile.open(fileobj=gz, mode="w") as tar:
+            for mname, data in (
+                (f"{META_DIR}/config.yml", config_text.encode()),
+                (f"{META_DIR}/manifest.json", manifest),
+            ):
+                tar.addfile(_info(mname, len(data)), io.BytesIO(data))
+            with build_dir.open("rb") as f:
+                tar.addfile(_info(name, build_dir.stat().st_size), f)
+        return buf.getvalue(), paths
+
     paths = collect(build_dir, ignored)
     manifest_file = build_dir / "manifest.json"
     if manifest_file.is_file():

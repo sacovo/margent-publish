@@ -190,31 +190,45 @@ def narrow_projects(config: dict, wanted: list[str]) -> str:
     return yaml.safe_dump({**config, "projects": list(dict.fromkeys(wanted))}, sort_keys=False)
 
 
+def _synthesize_config(projects: list[str]) -> tuple[str, dict]:
+    unique = list(dict.fromkeys(projects))
+    return yaml.safe_dump({"projects": unique}, sort_keys=False), {"projects": unique}
+
+
+def _check_target(target: Path, paths: list[str], limit_set) -> list:
+    if target.is_file():
+        return checker.problems(checker.check(target.parent, paths, limit_set))
+    return checker.problems(checker.check(target, paths, limit_set))
+
+
 def push(args) -> int:
     out = sys.stderr if args.json else sys.stdout  # with --json, stdout carries the JSON alone
+    target = Path(args.dir)
+    if not target.exists() or not (target.is_dir() or target.is_file()):
+        raise CLIError(f"{target} does not exist.")
     info = gitinfo.detect(Path.cwd())
     config_path = info.root / CONFIG_NAME
-    if not config_path.is_file():
-        raise CLIError(f"No {CONFIG_NAME} at the git root ({info.root}).")
-    config_text = config_path.read_text()
-    config = yaml.safe_load(config_text) or {}
-    if not isinstance(config, dict):
-        raise CLIError(f"{CONFIG_NAME} must be a mapping (key: value).")
-    if args.project:
-        config_text = narrow_projects(config, args.project)
+    if config_path.is_file():
+        config_text = config_path.read_text()
+        config = yaml.safe_load(config_text) or {}
+        if not isinstance(config, dict):
+            raise CLIError(f"{CONFIG_NAME} must be a mapping (key: value).")
+        if args.project:
+            config_text = narrow_projects(config, args.project)
+    elif args.project and not args.oidc:
+        config_text, config = _synthesize_config(args.project)
+    else:
+        raise CLIError(f"No {CONFIG_NAME} at the git root ({info.root}); pass --project PRJ for direct push.")
     server = resolve_server(args, config)
-    build_dir = Path(args.dir)
-    if not build_dir.is_dir():
-        raise CLIError(f"{build_dir} is not a directory.")
-    branch = args.branch or info.branch
+    branch = args.branch or info.branch or "main"
     # A source folder (PLAN §2.8) uploads without what .gitignore keeps out of the repo.
-    ignored = gitinfo.ignored(build_dir)
-    body, paths = build_archive(build_dir, config_text, ignored)
-    if skipped := ignored_html(build_dir, ignored):
+    ignored = gitinfo.ignored(target) if target.is_dir() else set()
+    body, paths = build_archive(target, config_text, ignored)
+    if target.is_dir() and (skipped := ignored_html(target, ignored)):
         # Built pages under a tracked folder are usually git-ignored output, and dropping them
         # silently looks like a rendering problem on the server.
         shown = ", ".join(skipped[:5]) + (f" and {len(skipped) - 5} more" if len(skipped) > 5 else "")
-        folder = build_dir.as_posix().rstrip("/")
+        folder = target.as_posix().rstrip("/")
         example = f" (`{folder}/` in .gitignore)" if folder not in ("", ".") else ""
         print(
             f"Warning: {len(skipped)} git-ignored HTML file(s) left out: {shown}. "
@@ -229,7 +243,7 @@ def push(args) -> int:
     state = "dirty" if info.dirty else info.sha[:12]
     print(f"{len(paths)} files, {len(body)} bytes; {info.repo or '?'} {branch or '?'} ({state}) -> {server}", file=out)
     limit_set, source = limits.fetch(server)
-    for r in checker.problems(checker.check(build_dir, paths, limit_set)):
+    for r in _check_target(target, paths, limit_set):
         print(f"Warning: {r.path}: {r.message} (margent check {args.dir} for details).", file=sys.stderr)
     local = {"repo": info.repo, "branch": branch, "sha": info.sha if not info.dirty else None, "dirty": info.dirty}
     if args.dry_run:
@@ -254,6 +268,47 @@ def push(args) -> int:
     code = report(status, data, out=out, wanted=args.project)
     if args.json:
         print(json.dumps({**data, "http_status": status, "exit": code, **local}))
+    return code
+
+
+def share(args) -> int:
+    """Create a direct-push project in --org and publish a file or directory straight to it."""
+    out = sys.stderr if args.json else sys.stdout
+    target = Path(args.path)
+    if not target.exists() or not (target.is_dir() or target.is_file()):
+        raise CLIError(f"{target} does not exist.")
+    server = login_server(args)
+    token = os.environ.get("MARGENT_TOKEN", "") or login.stored_token(server)
+    if not token:
+        raise CLIError(f"Run margent login --server {server}, or set MARGENT_TOKEN to a token with projects:create.")
+    name = (args.name or target.stem.replace("-", " ").replace("_", " ").strip() or target.name)[:120]
+    payload: dict[str, str] = {"name": name}
+    if args.slug:
+        payload["slug"] = args.slug
+    api_url = f"{server}/api/orgs/{urllib.parse.quote(args.org, safe='')}/projects"
+    c_status, created = _call(
+        api_url,
+        token,
+        json.dumps(payload).encode(),
+        {"Content-Type": "application/json"},
+    )
+    if c_status >= 400 or "project_id" not in created:
+        raise CLIError(f"Could not create project ({c_status}): {created.get('error', 'error')}")
+    project_id = created["project_id"]
+    url = created.get("url", "")
+    config_text, _ = _synthesize_config([project_id])
+    ignored = gitinfo.ignored(target) if target.is_dir() else set()
+    body, paths = build_archive(target, config_text, ignored)
+    headers = {"X-Margent-Branch": "main", "X-Margent-Repo": "", "X-Margent-Dirty": "1"}
+    print(f"Created {created.get('name', name)} ({project_id}); uploading {len(paths)} file(s)...", file=out)
+    status, data = upload(server, token, body, headers)
+    if status == 202 and data.get("status") == "processing" and not args.no_wait:
+        status, data = wait(server, lambda: token, data["build"])
+    code = report(status, data, out=out, wanted=[project_id])
+    if code == 0 and url:
+        print(f"Live at: {url}", file=out)
+    if args.json:
+        print(json.dumps({**data, "project_id": project_id, "url": url, "http_status": status, "exit": code}))
     return code
 
 
@@ -314,8 +369,8 @@ def do_logout(args) -> int:
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(prog="margent")
     sub = parser.add_subparsers(dest="command", required=True)
-    p = sub.add_parser("push", help="Upload a built directory.")
-    p.add_argument("dir", nargs="?", default="dist", help="Build output directory (default: dist).")
+    p = sub.add_parser("push", help="Upload a built directory or single file.")
+    p.add_argument("dir", nargs="?", default="dist", help="Build output directory or file (default: dist).")
     p.add_argument(
         "--project",
         action="append",
@@ -345,8 +400,16 @@ def main(argv=None) -> int:
     li.add_argument("--no-browser", action="store_true", help="Don't open a browser; paste the code it shows.")
     lo = sub.add_parser("logout", help="Revoke and forget the saved push token.")
     lo.add_argument("--server", help="Server URL (default: MARGENT_SERVER, or the only saved one).")
+    sh = sub.add_parser("share", help="Create a project in an organization and publish a file or directory to it.")
+    sh.add_argument("path", help="File or directory to share.")
+    sh.add_argument("--org", required=True, help="Organization slug.")
+    sh.add_argument("--name", help="Project name (default: derived from path).")
+    sh.add_argument("--slug", help="Optional project URL slug.")
+    sh.add_argument("--server", help="Server URL (default: MARGENT_SERVER or saved login).")
+    sh.add_argument("--no-wait", action="store_true", help="Don't wait for the server's scan and publish.")
+    sh.add_argument("--json", action="store_true", help="Print the outcome as one JSON object on stdout.")
     args = parser.parse_args(argv)
-    commands = {"check": check, "push": push, "login": do_login, "logout": do_logout}
+    commands = {"check": check, "push": push, "share": share, "login": do_login, "logout": do_logout}
     try:
         return commands[args.command](args)
     except (CLIError, ArchiveError, login.LoginError) as exc:
