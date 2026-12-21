@@ -366,6 +366,89 @@ def do_logout(args) -> int:
     return 0
 
 
+def template_push(args) -> int:
+    """Push an org template folder (template.yml + optional theme.css, starter.md, GUIDE.md, assets/)."""
+    import base64
+
+    out = sys.stderr if args.json else sys.stdout
+    root = Path(args.dir)
+    if not root.is_dir():
+        raise CLIError(f"{root} is not a directory.")
+    meta_path = root / "template.yml"
+    if not meta_path.is_file():
+        raise CLIError(f"No template.yml found in {root}.")
+    meta = yaml.safe_load(meta_path.read_text(encoding="utf-8")) or {}
+    if not isinstance(meta, dict):
+        raise CLIError("template.yml must be a mapping with slug, name, and kind.")
+    slug = str(meta.get("slug") or "").strip()
+    name = str(meta.get("name") or "").strip()
+    kind = str(meta.get("kind") or "marp").strip()
+    if not slug or not name:
+        raise CLIError("template.yml must set `slug` and `name`.")
+
+    css = ""
+    for candidate in ("theme.css", "style.css"):
+        p = root / candidate
+        if p.is_file() and not p.is_symlink():
+            css = p.read_text(encoding="utf-8")
+            break
+    starter_path = root / "starter.md"
+    starter_md = (
+        starter_path.read_text(encoding="utf-8") if starter_path.is_file() and not starter_path.is_symlink() else ""
+    )
+    guide_path = root / "GUIDE.md"
+    guide = guide_path.read_text(encoding="utf-8") if guide_path.is_file() and not guide_path.is_symlink() else ""
+
+    assets: list[dict[str, str]] = []
+    assets_dir = root / "assets"
+    if assets_dir.exists():
+        if assets_dir.is_symlink() or not assets_dir.is_dir():
+            raise CLIError("assets must be a regular directory (not a symlink).")
+        for entry in sorted(assets_dir.iterdir()):
+            if entry.is_symlink():
+                raise ArchiveError(f"Symlinks are not supported in assets/: {entry.name}")
+            if not entry.is_file():
+                continue
+            data = entry.read_bytes()
+            if len(data) > 1024 * 1024:
+                raise CLIError(f"Asset {entry.name} exceeds 1 MB.")
+            assets.append({"filename": entry.name, "content_b64": base64.b64encode(data).decode("ascii")})
+
+    server = login_server(args)
+    token = os.environ.get("MARGENT_TOKEN", "") or login.stored_token(server)
+    if not token:
+        raise CLIError(f"Run margent login --server {server}, or set MARGENT_TOKEN to an admin token.")
+    payload = {
+        "slug": slug,
+        "name": name,
+        "kind": kind,
+        "css": css,
+        "starter_md": starter_md,
+        "guide": guide,
+        "assets": assets,
+    }
+    url = f"{server}/api/orgs/{urllib.parse.quote(args.org, safe='')}/templates"
+    status, data = _call(url, token, json.dumps(payload).encode("utf-8"), {"Content-Type": "application/json"})
+    if status >= 400:
+        print(f"Template push failed ({status}): {data.get('error', 'error')}", file=out)
+        if args.json:
+            print(json.dumps({**data, "http_status": status, "exit": 1}))
+        return 1
+    action = "Created" if data.get("created") else "Updated"
+    print(
+        f"{action} template {data.get('slug', slug)} in {args.org} ({len(data.get('assets', []))} asset(s)).", file=out
+    )
+    if args.json:
+        print(json.dumps({**data, "http_status": status, "exit": 0}))
+    return 0
+
+
+def template_cmd(args) -> int:
+    if args.template_command == "push":
+        return template_push(args)
+    raise CLIError(f"Unknown template command: {args.template_command}")
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(prog="margent")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -408,8 +491,22 @@ def main(argv=None) -> int:
     sh.add_argument("--server", help="Server URL (default: MARGENT_SERVER or saved login).")
     sh.add_argument("--no-wait", action="store_true", help="Don't wait for the server's scan and publish.")
     sh.add_argument("--json", action="store_true", help="Print the outcome as one JSON object on stdout.")
+    tpl = sub.add_parser("template", help="Manage organization templates.")
+    tpl_sub = tpl.add_subparsers(dest="template_command", required=True)
+    tp = tpl_sub.add_parser("push", help="Create or update an organization template from a directory.")
+    tp.add_argument("dir", nargs="?", default=".", help="Template directory containing template.yml (default: .).")
+    tp.add_argument("--org", required=True, help="Organization slug.")
+    tp.add_argument("--server", help="Server URL (default: MARGENT_SERVER or saved login).")
+    tp.add_argument("--json", action="store_true", help="Print the outcome as one JSON object on stdout.")
     args = parser.parse_args(argv)
-    commands = {"check": check, "push": push, "share": share, "login": do_login, "logout": do_logout}
+    commands = {
+        "check": check,
+        "push": push,
+        "share": share,
+        "template": template_cmd,
+        "login": do_login,
+        "logout": do_logout,
+    }
     try:
         return commands[args.command](args)
     except (CLIError, ArchiveError, login.LoginError) as exc:
