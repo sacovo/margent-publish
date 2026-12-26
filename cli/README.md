@@ -5,9 +5,11 @@ themselves. The server renders Markdown and table files (CSV, Parquet, Arrow, ND
 Excel) into pages, so a repo of Markdown needs no build step. Run it from inside the content repo's git checkout.
 
 ```sh
-uv run --project /path/to/margent/cli margent push dist   # a built site
-uv run --project /path/to/margent/cli margent push .      # Markdown/CSV sources
-# or: uvx --from /path/to/margent/cli margent push .
+uv tool install margent   # or: pipx install margent
+margent push dist         # a built site
+margent push .            # Markdown/CSV sources
+# without installing: uvx margent push .
+# from a checkout: uv run --project /path/to/margent/cli margent push .
 ```
 
 Git-ignored files are left out, so pushing `.` doesn't upload `.venv/` or data your
@@ -91,4 +93,11 @@ their zip directory and first sheet's size checked. A binary file's unpacked siz
 known to the server. Exit code `1` when any file won't be a table or the upload would be
 refused, so it can gate CI.
 
+## Development
+
 Tests: `uv run pytest`.
+
+Releasing: in `cli/`, run `uv version --bump patch` (or `minor`), commit and push to
+`main`, then tag that commit `cli-v<version>` and push the tag.
+`.github/workflows/publish.yml` tests, builds and uploads to PyPI through trusted
+publishing (no token stored). A version on PyPI can't be replaced, only followed by a new one.
