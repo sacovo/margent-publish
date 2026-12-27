@@ -5,10 +5,15 @@ themselves. The server renders Markdown and table files (CSV, Parquet, Arrow, ND
 Excel) into pages, so a repo of Markdown needs no build step. Run it from inside the content repo's git checkout.
 
 ```sh
-uv tool install margent   # or: pipx install margent
+pip install margent
+```
+
+`uv tool install margent` and `pipx install margent` work too. With uv you can also run it
+without installing: `uvx margent push .`.
+
+```sh
 margent push dist         # a built site
 margent push .            # Markdown/CSV sources
-# without installing: uvx margent push .
 # from a checkout: uv run --project /path/to/margent/cli margent push .
 ```
 

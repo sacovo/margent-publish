@@ -168,6 +168,6 @@ Optional. Every `.html` file is a document either way; the manifest adds to it:
 - Pin every action by full commit SHA, and keep the job's `permissions` as given.
 - Run the build locally into the staging folder, and look at it: open a deck's `index.html` and
   check that it is slides, not a long page.
-- List what would be uploaded, without uploading: `margent push _margent --dry-run` (the CLI is
-  `cli/` in this repository). Each deck's `index.html` and `manifest.json` must be in the list.
+- List what would be uploaded, without uploading: `uvx margent push _margent --dry-run`
+  (or `pip install margent`, then without `uvx`). Each deck's `index.html` and `manifest.json` must be in the list.
 - Commit on a branch. Each push to a configured branch publishes a version.
